@@ -53835,7 +53835,7 @@ const Earthwork = (() => {
   const archived = [];
   const keys = {KeyW:[0,-1],ArrowUp:[0,-1],KeyS:[0,1],ArrowDown:[0,1],
     KeyA:[-1,0],ArrowLeft:[-1,0],KeyD:[1,0],ArrowRight:[1,0]};
-  let terrain, run, player, ai, tiles, shown, floor, aim = 0;
+  let terrain, run, player, ai, tiles, shown, floor, aim = 0, colorScale = 1, depthScale = 1;
   let playing = false, top = false, yaw = .63, pitch = .86, zoom = 1;
   let aiCredit = 0, lastMove = 0, lastFrame = 0, dirty = true;
 
@@ -53870,7 +53870,7 @@ const Earthwork = (() => {
     transform.updateMatrix();
     tiles.setMatrixAt(i, transform.matrix);
     const difference = height - run.target;
-    const intensity = Math.min(1, Math.abs(difference) / run.scale);
+    const intensity = Math.min(1, Math.abs(difference) / colorScale);
     if (Math.abs(difference) < .001) color.copy(gray);
     else if (difference > 0) color.copy(paleRed).lerp(red, intensity);
     else color.copy(paleGreen).lerp(green, intensity);
@@ -53884,7 +53884,11 @@ const Earthwork = (() => {
   function showRun(active) {
     run = active;
     pending.clear();
-    shown = Float64Array.from(run.grid, balance => run.target + balance);
+    // 按格面积摊余量：柱高=等效挖深/填厚（格值 m³ ÷ 格面积 m²）。预设格距 1 m 不变，
+    // 真实场景（5 m 格）把 ±90 m³ 的体积尖峰摊成 ±3.6 m 深度，避免渲染畸形。
+    depthScale = 1 / ((scenario?.cellSideM ?? 1) ** 2);
+    shown = Float64Array.from(run.grid, balance => run.target + balance * depthScale);
+    colorScale = run.scale * depthScale;
     if (!tiles || tiles.count !== shown.length) {
       if (tiles) {
         scene.remove(tiles);
@@ -53899,7 +53903,7 @@ const Earthwork = (() => {
       scene.add(tiles);
     }
     const n = terrain.n;
-    floor = Math.min(...terrain.heights, run.target) - .65;
+    floor = Math.min(...shown, run.target) - .65;
     base.position.y = floor - .20;
     base.scale.set(n+.44,.4,n+.44);
     for (let i=0; i<shown.length; i++) tileUpdate(i, shown[i]);
@@ -54297,7 +54301,7 @@ const Earthwork = (() => {
     const easing = 1-Math.exp(-18*elapsed);
     if (pending.size) {
       for (const i of pending) {
-        const finalHeight = run.target + run.grid[i];
+        const finalHeight = run.target + run.grid[i] * depthScale;
         shown[i] += (finalHeight-shown[i])*easing;
         if (Math.abs(finalHeight-shown[i]) < .002) {
           shown[i] = finalHeight;
