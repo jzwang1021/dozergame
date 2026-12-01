@@ -16,6 +16,10 @@ SIZE = 16
 UNITS = 1000
 CAPACITY = 2 * UNITS
 PRESETS = [(20261125, 0.9, "缓坡浅洼"), (20261126, 1.25, "交错丘谷"), (20261127, 1.75, "起伏山脊")]
+# 真实试区场景（推土机槽推）：从 5 m 格网裁子区，刀容量 4 m³ 自然方
+REAL_SIZE = 32
+REAL_CAPACITY = 4.0
+REAL_LABEL = "真实试区 · 推土机槽推 4 m³"
 
 
 def terrain(seed, roughness):
@@ -43,6 +47,100 @@ def terrain(seed, roughness):
     units[np.argsort(units - scaled, kind="stable")[:missing]] += 1
     assert units.sum() == 0
     return units
+
+
+def real_units(size=REAL_SIZE):
+    """从真实 5 m 格网裁 size×size 子区，取盈亏量整数化并调平（挖填平衡）。"""
+    root = DIRECTORY.parent
+    tp, dp = root / "terrain_5m_grid.npz", root / "design_5m_grid.npz"
+    if not (tp.exists() and dp.exists()):
+        return None
+    with np.load(tp) as terrain, np.load(dp) as design:
+        ground, target = terrain["Z"], design["Z"]
+        valid = ((terrain["mask_reason"] == 0) & (design["mask_reason"] == 0)
+                 & np.isfinite(ground) & np.isfinite(target))
+        volume = np.where(valid, (target.astype(float) - ground) * 25.0, 0.0)
+    from numpy.lib.stride_tricks import sliding_window_view
+    count = sliding_window_view(valid, (size, size)).sum(axis=(2, 3))
+    net = sliding_window_view(volume, (size, size)).sum(axis=(2, 3))
+    ok = (count == size * size) & (sliding_window_view(volume > 0, (size, size)).sum(axis=(2, 3)) > 0) \
+         & (sliding_window_view(volume < 0, (size, size)).sum(axis=(2, 3)) > 0)
+    if not ok.any():
+        return None
+    score = np.where(ok, np.abs(net), np.inf)
+    r0, c0 = np.unravel_index(int(np.argmin(score)), score.shape)
+    sub = volume[r0:r0 + size, c0:c0 + size]
+    scaled = sub.ravel() * UNITS          # 展平：argsort 必须作用在 1D 上
+    units = np.floor(scaled).astype(int)
+    missing = -int(units.sum())
+    if missing:
+        order = np.argsort(units - scaled, kind="stable")   # 误差升序：最负（floor 损失大）在前
+        if missing > 0:                                    # 总量偏负：给损失最小的格 +1
+            units[order[::-1][:missing]] += 1
+        else:                                              # 总量偏正：从损失最大的格 −1
+            units[order[:-missing]] -= 1
+    if units.sum() != 0:
+        raise RuntimeError(f"真实子区方量调平失败：残差 {int(units.sum())}")
+    return units
+
+
+def slot_trips(units, capacity, size):
+    """LP 工单 → 按刀容量拆批 → 按切土点行优先排序（同一槽道连续推进）。"""
+    amounts = units.reshape(size, size) / UNITS
+    trips, _ = solve_transport(np.maximum(amounts, 0), np.maximum(-amounts, 0),
+                               1, 200_000, 60, "highs")
+    quota = int(round(capacity * UNITS))
+    out = []
+    for a, b, q in trips:
+        remain = int(round(q * UNITS))
+        while remain > 0:
+            take = min(remain, quota)
+            out.append((int(a), int(b), take))
+            remain -= take
+    out.sort(key=lambda item: (item[0] // size, item[0] % size))
+    return out
+
+
+def move_actions(start, end, size):
+    """a→b 的四邻域逐步动作（先列后行），与 replay 的 move_to 一致。"""
+    sy, sx = divmod(start, size)
+    ey, ex = divmod(end, size)
+    acts = []
+    for diff, horizontal in ((ex - sx, True), (ey - sy, False)):
+        step = 1 if diff > 0 else -1
+        acts.extend([["move", step, 0] if horizontal else ["move", 0, step]] * abs(diff))
+    return acts
+
+
+def slot_replay(units, trips, size):
+    """槽推回放：切土 → 推运 → 卸铺 → 沿原槽倒回切土点。"""
+    actions = []
+    stock = units.copy()
+    position = work = empty = steps = 0
+    for source, sink, amount in trips:
+        if not 0 < amount <= min(quota_check := 10**12, stock[source], -stock[sink]):
+            raise ValueError("槽推工单超出格点库存")
+        approach = move_actions(position, source, size)          # 侧移/走向切土点（空载）
+        actions.extend(approach)
+        steps += len(approach); empty += len(approach)
+        actions.append(["transfer", amount / UNITS])
+        stock[source] -= amount
+        push = move_actions(source, sink, size)                   # 带土推运
+        actions.extend(push)
+        steps += len(push); work += amount * len(push) / UNITS
+        actions.append(["transfer", -amount / UNITS])
+        stock[sink] += amount
+        if not np.any(stock):        # 场地已达标：游戏会丢弃此后的动作，这里同步不生成
+            position = sink
+            break
+        back = move_actions(sink, source, size)                   # 沿原槽倒回（空载）
+        actions.extend(back)
+        steps += len(back); empty += len(back)
+        position = source
+    if np.any(stock):
+        raise ValueError("槽推回放结束后仍有剩余挖填量")
+    return {"actions": actions, "score": {"work": work, "empty": empty, "steps": steps,
+                                          "progress": 100}}
 
 
 def distance(a, b):
@@ -131,6 +229,15 @@ def generate():
         scenarios.append({"seed": seed, "label": label, "size": SIZE, "roughness": roughness,
                           "target": 3, "capacity": CAPACITY / UNITS,
                           "heights": (3 + units / UNITS).tolist(), "algorithms": algorithms})
+    real = real_units()
+    if real is not None:
+        trips = slot_trips(real, REAL_CAPACITY, REAL_SIZE)
+        scenarios.append({"seed": 0, "label": REAL_LABEL, "size": REAL_SIZE,
+                          "roughness": 0, "target": 3, "capacity": REAL_CAPACITY,
+                          "heights": (3 + real / UNITS).tolist(),
+                          "algorithms": {"slot": slot_replay(real, trips, REAL_SIZE)}})
+        print(f"真实场景: {REAL_SIZE}×{REAL_SIZE}, {len(trips)} 笔槽推工单, "
+              f"{len(scenarios[-1]['algorithms']['slot']['actions'])} 个动作")
     payload = json.dumps({"schemaVersion": 1, "scenarios": scenarios}, ensure_ascii=False, separators=(",", ":"))
     (DIRECTORY / "algorithms.json").write_text(payload + "\n", encoding="utf-8")
     path = DIRECTORY / "index.html"

@@ -1,0 +1,392 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>推土机槽推作业演示</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden;
+    font-family: "Microsoft YaHei", "PingFang SC", "Source Han Sans", sans-serif;
+    background: #0d1216; color: #e8eef2; }
+  #cv { display: block; width: 100%; height: 100%; }
+  .card { position: absolute; background: rgba(255,255,255,0.96); color: #1a2228;
+    border: 1px solid #cfd8de; border-radius: 8px; box-shadow: 0 4px 14px rgba(0,0,0,.35);
+    padding: 10px 13px; font-size: 13px; line-height: 1.6; }
+  #hudTrip { left: 14px; top: 14px; min-width: 210px; }
+  #hudTotal { right: 14px; top: 14px; min-width: 220px; }
+  .card h3 { margin: 0 0 6px; font-size: 13px; font-weight: 600; color: #24505f;
+    border-bottom: 1px solid #e2e8ec; padding-bottom: 4px; }
+  .kv { display: flex; justify-content: space-between; gap: 14px; }
+  .kv b { font-weight: 600; font-variant-numeric: tabular-nums; }
+  #phaseTag { display: inline-block; padding: 1px 7px; border-radius: 10px;
+    font-size: 12px; background: #e7eef2; color: #24505f; }
+  #controls { position: absolute; left: 50%; transform: translateX(-50%); bottom: 16px;
+    display: flex; gap: 8px; align-items: center; background: rgba(255,255,255,0.96);
+    color: #1a2228; border: 1px solid #cfd8de; border-radius: 8px; padding: 8px 12px;
+    box-shadow: 0 4px 14px rgba(0,0,0,.35); font-size: 13px; }
+  button { font: inherit; padding: 5px 12px; border: 1px solid #9fb3bd; border-radius: 6px;
+    background: #f4f8fa; color: #1a2228; cursor: pointer; }
+  button:hover { background: #e3edf2; }
+  input[type=range] { width: 110px; }
+  #legend { position: absolute; left: 14px; bottom: 78px; font-size: 12px;
+    background: rgba(13,18,22,0.72); border: 1px solid #26333d; border-radius: 8px;
+    padding: 8px 11px; line-height: 1.7; }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 2px;
+    margin-right: 6px; vertical-align: middle; }
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+
+<div class="card" id="hudTrip">
+  <h3>当前作业段</h3>
+  <div class="kv"><span>进度</span><b id="tProg">1 / 80</b></div>
+  <div class="kv"><span>阶段</span><b><span id="phaseTag">切土</span></b></div>
+  <div class="kv"><span>刀容量</span><b id="tCap">4.0 m³</b></div>
+  <div class="kv"><span>本趟装土</span><b id="tQ">—</b></div>
+  <div class="kv"><span>推运距离</span><b id="tPush">—</b></div>
+  <div class="kv"><span>退回距离</span><b id="tBack">—</b></div>
+  <div class="kv"><span>退回方式</span><b id="tMode">槽推原路</b></div>
+</div>
+
+<div class="card" id="hudTotal">
+  <h3>累计（已演示段）</h3>
+  <div class="kv"><span>已完成</span><b id="sDone">0 / 80 段</b></div>
+  <div class="kv"><span>推运总长</span><b id="sPush">0 m</b></div>
+  <div class="kv"><span>倒回总长</span><b id="sBack">0 m</b></div>
+  <div class="kv"><span>倒回占比</span><b id="sRatio">—</b></div>
+  <div class="kv"><span>载荷功</span><b id="sWork">0 m³·m</b></div>
+  <div class="kv"><span>土方量</span><b id="sVol">0 m³</b></div>
+</div>
+
+<div id="legend">
+  <span class="dot" style="background:#c8453a"></span>挖方格（需削平）<br>
+  <span class="dot" style="background:#3a72b8"></span>填方格（需补土）<br>
+  <span class="dot" style="background:#5d6b74"></span>中性格<br>
+  深色线 = 已推运槽道
+</div>
+
+<div id="controls">
+  <button id="btnPlay">暂停</button>
+  <button id="btnPrev">上一段</button>
+  <button id="btnNext">下一段</button>
+  <button id="btnReplay">重播</button>
+  <span>退回方式</span>
+  <select id="mode" style="font:inherit;padding:4px 6px;border:1px solid #9fb3bd;border-radius:6px;background:#f4f8fa">
+    <option value="slot" selected>槽推往返（原路倒回）</option>
+    <option value="short">最近接续（多点作业机型）</option>
+  </select>
+  <span>速度</span><input id="spd" type="range" min="0.2" max="8" step="0.2" value="1">
+  <span id="spdTxt">1.0×</span>
+  <button id="btnView">近景</button>
+</div>
+
+<script id="demo-data" type="application/json">__DEMO_DATA__</script>
+<script src="three.r160.js"></script>
+<script>
+(function () {
+"use strict";
+const DATA = JSON.parse(document.getElementById("demo-data").textContent);
+const SUB = DATA["子区"], CAP = DATA["容量_m3"], TRIPS = DATA["trips"];
+const STEP = SUB.step, SIDE = SUB.side;
+const offX = (SIDE - 1) * STEP / 2, offZ = (SIDE - 1) * STEP / 2;
+const wx = c => c * STEP - offX;
+const wz = r => r * STEP - offZ;
+
+/* ---------- 场景 ---------- */
+const canvas = document.getElementById("cv");
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x0d1216);
+scene.fog = new THREE.Fog(0x0d1216, 420, 760);
+const camera = new THREE.PerspectiveCamera(45, 1, 1, 2000);
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0x1b2630, 1.15));
+const sun = new THREE.DirectionalLight(0xffffff, 1.35);
+sun.position.set(120, 240, 90);
+scene.add(sun);
+
+/* ---------- 地形格 ---------- */
+const cutArr = DATA["格网"].cut, fillArr = DATA["格网"].fill;
+const cellGeo = new THREE.PlaneGeometry(STEP * 0.94, STEP * 0.94);
+cellGeo.rotateX(-Math.PI / 2);
+const cellMat = new THREE.MeshLambertMaterial({});
+const cells = new THREE.InstancedMesh(cellGeo, cellMat, SIDE * SIDE);
+const m4 = new THREE.Matrix4(), col = new THREE.Color();
+function cellColor(cut, fill) {
+  if (cut > 0.05) { const t = Math.min(cut / 18, 1); return col.setRGB(0.55 + 0.25 * t, 0.20 - 0.08 * t, 0.16 - 0.06 * t); }
+  if (fill > 0.05) { const t = Math.min(fill / 18, 1); return col.setRGB(0.20 - 0.07 * t, 0.42 - 0.08 * t, 0.62 + 0.22 * t); }
+  return col.setRGB(0.36, 0.42, 0.46);
+}
+for (let r = 0; r < SIDE; r++) {
+  for (let c = 0; c < SIDE; c++) {
+    const i = r * SIDE + c;
+    const cut = cutArr[i], fill = fillArr[i];
+    const lift = Math.max(-3.5, Math.min(3.5, cut / 25 * 1.0 - fill / 25 * 1.0));
+    m4.makeTranslation(wx(c), 1.0 + lift * 0.5, wz(r));
+    cells.setMatrixAt(i, m4);
+    cells.setColorAt(i, cellColor(cut, fill));
+  }
+}
+cells.instanceMatrix.needsUpdate = true;
+if (cells.instanceColor) cells.instanceColor.needsUpdate = true;
+scene.add(cells);
+
+const grid = new THREE.GridHelper(SIDE * STEP, SIDE, 0x2a3842, 0x1e2a32);
+grid.position.y = 0.9;
+scene.add(grid);
+
+/* ---------- 推土机 ---------- */
+const dozer = new THREE.Group();
+const bodyMat = new THREE.MeshLambertMaterial({ color: 0xd8a41c });
+const darkMat = new THREE.MeshLambertMaterial({ color: 0x22282c });
+const body = new THREE.Mesh(new THREE.BoxGeometry(3.4, 1.5, 4.8), bodyMat);
+body.position.y = 1.75; dozer.add(body);
+const cab = new THREE.Mesh(new THREE.BoxGeometry(2.1, 1.4, 1.9), new THREE.MeshLambertMaterial({ color: 0x3a444b }));
+cab.position.set(0, 3.1, -0.7); dozer.add(cab);
+[-1.5, 1.5].forEach(dx => {
+  const tr = new THREE.Mesh(new THREE.BoxGeometry(0.75, 0.95, 5.2), darkMat);
+  tr.position.set(dx, 0.85, 0); dozer.add(tr);
+});
+const blade = new THREE.Group();
+const plate = new THREE.Mesh(new THREE.BoxGeometry(3.8, 1.5, 0.24),
+  new THREE.MeshLambertMaterial({ color: 0x8d949a }));
+blade.add(plate);
+[-1.2, 1.2].forEach(dx => {
+  const arm = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.22, 2.6), darkMat);
+  arm.position.set(dx, -0.1, -1.3); blade.add(arm);
+});
+const soil = new THREE.Mesh(new THREE.SphereGeometry(1, 14, 10),
+  new THREE.MeshLambertMaterial({ color: 0xa8763c }));
+soil.position.set(0, 0.55, 1.25);
+soil.scale.set(2.1, 1.15, 1.5);
+soil.visible = false;
+blade.position.set(0, 1.35, 2.9);
+dozer.add(blade); dozer.add(soil);
+scene.add(dozer);
+
+/* ---------- 轨迹（已作业槽道） ---------- */
+const trails = new THREE.Group();
+scene.add(trails);
+const trailMat = new THREE.MeshBasicMaterial({ color: 0x8a5528 });
+function addTrail(pushPath) {
+  for (let i = 0; i < pushPath.length - 1; i++) {
+    const a = pushPath[i], b = pushPath[i + 1];
+    const x0 = wx(a[1]), z0 = wz(a[0]), x1 = wx(b[1]), z1 = wz(b[0]);
+    const len = Math.hypot(x1 - x0, z1 - z0);
+    if (len < 1e-6) continue;
+    const seg = new THREE.Mesh(new THREE.BoxGeometry(1.5, 0.1, len + 0.2), trailMat);
+    seg.position.set((x0 + x1) / 2, 1.08, (z0 + z1) / 2);
+    seg.rotation.y = Math.atan2(x1 - x0, z1 - z0);
+    trails.add(seg);
+  }
+}
+
+/* ---------- 相机控制 ---------- */
+let camTheta = -Math.PI / 2.6, camPhi = 0.80, camDist = 78, viewMode = 0;  // 0 近景 1 全景 2 顶视
+const camTarget = new THREE.Vector3();
+function applyCam() {
+  const base = [camDist, 300, 320][viewMode];
+  if (viewMode === 2) {
+    camera.position.set(camTarget.x, base, camTarget.z + 0.001);
+  } else {
+    camera.position.set(
+      camTarget.x + base * Math.sin(camPhi) * Math.cos(camTheta),
+      base * Math.cos(camPhi),
+      camTarget.z + base * Math.sin(camPhi) * Math.sin(camTheta));
+  }
+  camera.lookAt(camTarget);
+}
+let dragging = false, lastX = 0, lastY = 0;
+canvas.addEventListener("pointerdown", e => { dragging = true; lastX = e.clientX; lastY = e.clientY; });
+addEventListener("pointerup", () => dragging = false);
+addEventListener("pointermove", e => {
+  if (!dragging) return;
+  camTheta -= (e.clientX - lastX) * 0.006;
+  camPhi = Math.max(0.15, Math.min(1.45, camPhi - (e.clientY - lastY) * 0.005));
+  lastX = e.clientX; lastY = e.clientY; applyCam();
+});
+canvas.addEventListener("wheel", e => {
+  e.preventDefault();
+  camDist = Math.max(90, Math.min(650, camDist * (1 + Math.sign(e.deltaY) * 0.08)));
+  applyCam();
+}, { passive: false });
+
+/* ---------- 播放状态机 ---------- */
+const SPEED_PUSH = 16, SPEED_BACK = 28;         // 演示折算速度 m/s（真实推运 0.6–1.1、倒车 1.5–2.5 m/s）
+const DWELL = { cut: 0.55, unload: 0.45 };      // 切土 / 卸铺停留 s
+const PHASES = ["cut", "push", "unload", "back"];
+const PHASE_NAME = { cut: "切土", push: "带土推运", unload: "卸铺", back: "空载倒回" };
+let ti = 0, phase = 0, prog = 0, dwell = 0, playing = true, speedMul = 1, mode = 'slot';
+const acc = { done: 0, push: 0, back: 0, work: 0, vol: 0 };
+
+function trip() { return TRIPS[Math.min(ti, TRIPS.length - 1)]; }
+function backPath(t) { return mode === 'slot' ? t.back_slot : t.back_short; }
+function backMeters(t) { return mode === 'slot' ? t.back_slot_m : t.back_short_m; }
+function pathOf(t) { return phase === 3 ? backPath(t) : t.push; }
+function pathLen(t) { return ((phase === 3 ? backPath(t) : t.push).length - 1) * STEP; }
+
+function placeOn(path, f) {
+  const n = path.length - 1;
+  if (n <= 0) { const p = path[0]; return { x: wx(p[1]), z: wz(p[0]), dir: [0, 1] }; }
+  const u = Math.max(0, Math.min(n - 1e-6, f * n));
+  const i = Math.floor(u), k = u - i;
+  const a = path[i], b = path[i + 1];
+  const x0 = wx(a[1]), z0 = wz(a[0]), x1 = wx(b[1]), z1 = wz(b[0]);
+  return { x: x0 + (x1 - x0) * k, z: z0 + (z1 - z0) * k, dir: [x1 - x0, z1 - z0] };
+}
+
+function setDozer(path, f, bladeDown, load, reverse) {
+  const p = placeOn(path, f);
+  dozer.position.set(p.x, 0, p.z);
+  let ang = Math.atan2(p.dir[0], p.dir[1]);
+  if (reverse) ang = Math.atan2(-p.dir[0], -p.dir[1]);
+  dozer.rotation.y = ang;
+  blade.position.y = bladeDown ? 1.15 : 2.35;      // 刀板升降
+  soil.visible = bladeDown && load > 0.01;
+  if (soil.visible) {
+    const s = Math.min(1, load / CAP * 1.15);
+    soil.scale.set(1.1 + 0.9 * s, 0.5 + 0.5 * s, 0.8 + 0.5 * s);
+    soil.position.y = -0.25 + 0.35 * s;
+  }
+}
+
+function enterPhase(n) {
+  phase = n;
+  prog = 0;
+  dwell = 0;
+  document.getElementById("phaseTag").textContent = PHASE_NAME[PHASES[phase]];
+  if (PHASES[phase] === "cut") {
+    const t = trip();
+    setDozer(t.push, 0, true, 0, false);
+  }
+  if (PHASES[phase] === "unload") {
+    const t = trip();
+    setDozer(t.push, 1, true, t.q, false);
+  }
+}
+
+function finishTrip() {
+  const t = trip();
+  addTrail(t.push);
+  acc.done++;
+  acc.push += t.push_m;
+  acc.back += backMeters(t);
+  acc.work += t.q * t.push_m;
+  acc.vol += t.q;
+  refreshTotal();
+  ti++;
+  if (ti >= TRIPS.length) { ti = 0; playing = false; document.getElementById("btnPlay").textContent = "播放"; }
+  refreshTrip();
+  enterPhase(0);
+}
+
+function update(dt) {
+  const t = trip();
+  const ph = PHASES[phase];
+  if (ph === "cut" || ph === "unload") {
+    dwell += dt;
+    if (dwell >= DWELL[ph] * (ph === "cut" ? 1 : 1)) enterPhase(phase + 1);
+    return;
+  }
+  const len = Math.max(STEP, pathLen(t));
+  const v = (ph === "push" ? SPEED_PUSH : SPEED_BACK) * speedMul;
+  prog += dt * v / len;
+  if (prog >= 1) { prog = 1; setDozer(pathOf(t), 1, ph === "push", ph === "push" ? t.q : 0, ph === "back"); if (ph === "back") { finishTrip(); return; } enterPhase(phase + 1); return; }
+  if (ph === "push") setDozer(t.push, prog, true, t.q * Math.min(1, prog * 1.6), false);
+  else setDozer(backPath(t), prog, false, 0, true);
+}
+
+/* ---------- HUD ---------- */
+function refreshTrip() {
+  const t = trip();
+  document.getElementById("tProg").textContent = (ti + 1) + " / " + TRIPS.length;
+  document.getElementById("tCap").textContent = CAP.toFixed(1) + " m³";
+  document.getElementById("tQ").textContent = t.q.toFixed(2) + " m³";
+  document.getElementById("tPush").textContent = t.push_m.toFixed(0) + " m";
+  document.getElementById("tBack").textContent = backMeters(t).toFixed(0) + " m";
+  document.getElementById("tMode").textContent = mode === "slot" ? "槽推原路" : "最近接续";
+}
+function refreshTotal() {
+  document.getElementById("sDone").textContent = acc.done + " / " + TRIPS.length + " 段";
+  document.getElementById("sPush").textContent = acc.push.toFixed(0) + " m";
+  document.getElementById("sBack").textContent = acc.back.toFixed(0) + " m";
+  document.getElementById("sRatio").textContent = acc.push + acc.back > 0
+    ? (acc.back * 100 / (acc.push + acc.back)).toFixed(1) + "%" : "—";
+  document.getElementById("sWork").textContent = acc.work.toFixed(0) + " m³·m";
+  document.getElementById("sVol").textContent = acc.vol.toFixed(1) + " m³";
+}
+
+/* ---------- 控件 ---------- */
+document.getElementById("btnPlay").onclick = e => {
+  playing = !playing;
+  e.target.textContent = playing ? "暂停" : "播放";
+};
+document.getElementById("btnPrev").onclick = () => {
+  ti = Math.max(0, ti - 1); refreshTrip(); enterPhase(0);
+};
+document.getElementById("btnNext").onclick = () => {
+  ti = Math.min(TRIPS.length - 1, ti + 1); refreshTrip(); enterPhase(0);
+};
+document.getElementById("btnReplay").onclick = () => {
+  while (trails.children.length) trails.remove(trails.children[0]);
+  ti = 0; phase = 0; prog = 0; dwell = 0;
+  acc.done = acc.push = acc.back = acc.work = acc.vol = 0;
+  refreshTotal(); refreshTrip(); enterPhase(0);
+  playing = true; document.getElementById("btnPlay").textContent = "暂停";
+};
+document.getElementById("spd").oninput = e => {
+  speedMul = parseFloat(e.target.value);
+  document.getElementById("spdTxt").textContent = speedMul.toFixed(1) + "×";
+};
+document.getElementById("mode").onchange = e => {
+  mode = e.target.value;
+  ti = Math.max(0, ti); phase = 0; prog = 0; dwell = 0;
+  acc.done = acc.push = acc.back = acc.work = acc.vol = 0;
+  while (trails.children.length) trails.remove(trails.children[0]);
+  refreshTrip(); refreshTotal(); enterPhase(0);
+};
+document.getElementById("btnView").onclick = e => {
+  viewMode = (viewMode + 1) % 3;
+  e.target.textContent = ["近景", "全景", "顶视"][viewMode];
+  applyCam();
+};
+addEventListener("keydown", e => {
+  if (e.code === "Space") { e.preventDefault(); document.getElementById("btnPlay").click(); }
+  if (e.code === "ArrowRight") document.getElementById("btnNext").click();
+  if (e.code === "ArrowLeft") document.getElementById("btnPrev").click();
+});
+
+/* ---------- 渲染循环 ---------- */
+function resize() {
+  const w = innerWidth, h = innerHeight;
+  renderer.setSize(w, h, false);
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+}
+addEventListener("resize", resize);
+resize();
+applyCam();
+refreshTrip();
+refreshTotal();
+enterPhase(0);
+
+const clock = new THREE.Clock();
+function loop() {
+  requestAnimationFrame(loop);
+  const dt = Math.min(0.05, clock.getDelta());
+  if (playing) update(dt * 1.0);
+  camTarget.lerp(dozer.position, 0.14);
+  applyCam();
+  renderer.render(scene, camera);
+}
+loop();
+
+/* 供外部核查：暴露当前状态 */
+window.__demoState = () => ({ ti, phase: PHASES[phase], prog: +prog.toFixed(3), acc });
+})();
+</script>
+</body>
+</html>
