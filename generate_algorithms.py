@@ -348,6 +348,15 @@ def build_real_scenario():
         "accounting": accounting, "lower_bound": lower_bound, "zoning": zoning,
         "algorithms": {"slot": {"actions": actions, "markers": markers, "score": score}},
     }
+    # 理想调配对照：同一库存上的贪心 / LP 拆趟回放，无槽推工艺约束（带土可跨轴转弯），
+    # 用于对比"工艺约束代价"，不作为槽推方案。
+    real_units = (milli_cut - milli_fill).ravel()
+    scenario["algorithms"]["greedy"] = replay(
+        real_units, greedy_trips(real_units, REAL_SIZE, cap_units), REAL_SIZE, cap_units)
+    for solver in ("highs", "ortools"):
+        scenario["algorithms"][solver] = replay(
+            real_units, optimized_trips(real_units, solver, REAL_SIZE, cap_units),
+            REAL_SIZE, cap_units)
     print(f"演示窗：试区 行{row} 列{col}，{REAL_SIZE}×{REAL_SIZE} 格（{REAL_SIZE*REAL_STEP} m 见方）")
     print(f"趟次 {len(trips)}（行带 {row_trips} / 列带 {col_trips}），多刀格 {multi_cells}，"
           f"平均满载率 {zoning['avg_load_pct']:.1f}%")
@@ -394,20 +403,20 @@ def generate():
     path.write_text(html, encoding="utf-8")
 
 
-def distance(a, b):
-    ay, ax = divmod(a, SIZE)
-    by, bx = divmod(b, SIZE)
+def distance(a, b, size=SIZE):
+    ay, ax = divmod(a, size)
+    by, bx = divmod(b, size)
     return abs(ay - by) + abs(ax - bx)
 
 
-def greedy_trips(units):
+def greedy_trips(units, size=SIZE, capacity_units=CAPACITY):
     cut = {i: int(q) for i, q in enumerate(units) if q > 0}
     fill = {i: int(-q) for i, q in enumerate(units) if q < 0}
     position = 0
     while cut:
-        source = min(cut, key=lambda i: distance(position, i))
-        sink = min(fill, key=lambda i: distance(source, i))
-        amount = min(cut[source], fill[sink], CAPACITY)
+        source = min(cut, key=lambda i: distance(position, i, size))
+        sink = min(fill, key=lambda i: distance(source, i, size))
+        amount = min(cut[source], fill[sink], capacity_units)
         yield source, sink, amount
         for stock, cell in ((cut, source), (fill, sink)):
             stock[cell] -= amount
@@ -416,16 +425,16 @@ def greedy_trips(units):
         position = sink
 
 
-def optimized_trips(units, solver):
-    amounts = units.reshape(SIZE, SIZE) / UNITS
+def optimized_trips(units, solver, size=SIZE, capacity_units=CAPACITY):
+    amounts = np.asarray(units, dtype=float).reshape(size, size) / UNITS
     trips, _ = solve_transport(np.maximum(amounts, 0), np.maximum(-amounts, 0),
                                1, 10_000, 30, solver)
     pending = [(int(a), int(b), round(q * UNITS)) for a, b, q in trips]
     position = 0
     while pending:
-        index = min(range(len(pending)), key=lambda i: distance(position, pending[i][0]))
+        index = min(range(len(pending)), key=lambda i: distance(position, pending[i][0], size))
         source, sink, quantity = pending[index]
-        amount = min(quantity, CAPACITY)
+        amount = min(quantity, capacity_units)
         yield source, sink, amount
         if quantity > amount:
             pending[index] = source, sink, quantity - amount
@@ -434,27 +443,27 @@ def optimized_trips(units, solver):
         position = sink
 
 
-def replay(units, trips):
+def replay(units, trips, size=SIZE, capacity_units=CAPACITY):
     actions = []
-    stock = units.copy()
+    stock = np.asarray(units).copy()
     position = work = empty = steps = 0
 
     def move_to(destination, load):
         nonlocal position, work, empty, steps
-        row, column = divmod(position, SIZE)
-        end_row, end_column = divmod(destination, SIZE)
+        row, column = divmod(position, size)
+        end_row, end_column = divmod(destination, size)
         for difference, horizontal in ((end_column - column, True), (end_row - row, False)):
             direction = 1 if difference > 0 else -1
             actions.extend([["move", direction, 0] if horizontal else ["move", 0, direction]]
                            * abs(difference))
-        count = distance(position, destination)
+        count = distance(position, destination, size)
         steps += count
         work += load * count
         empty += count if load == 0 else 0
         position = destination
 
     for source, sink, amount in trips:
-        if not 0 < amount <= min(CAPACITY, stock[source], -stock[sink]):
+        if not 0 < amount <= min(capacity_units, stock[source], -stock[sink]):
             raise ValueError("回放工单超出格点库存或铲刀容量")
         move_to(source, 0)
         actions.append(["transfer", amount / UNITS])
